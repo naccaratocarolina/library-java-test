@@ -9,6 +9,7 @@ import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.coldis.library.helper.RandomHelper;
 import org.coldis.library.test.failfast.FailFastExtension;
+import org.junit.jupiter.api.extension.BeforeTestExecutionCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.extension.ExtensionContext.Namespace;
 import org.junit.jupiter.api.extension.TestExecutionExceptionHandler;
@@ -41,6 +42,18 @@ import org.springframework.test.context.junit.jupiter.SpringExtension;
  * The actual delay before attempt N is: (fixedDelay + random[0..randomDelay]) *
  * N.
  *
+ * <h2>Attempt log</h2> Once a test fails, every attempt is logged on one line
+ * with how long its test method ran, waits and lifecycle methods excluded:
+ *
+ * <pre>
+ * Attempt 1 of 3 for com.acme.FooTest.bar failed in 1234 ms at FooTest.java:118: java.lang.AssertionError
+ * Attempt 2 of 3 for com.acme.FooTest.bar passed in 987 ms
+ * </pre>
+ *
+ * An attempt whose {@code @BeforeEach} failed never reached the test method and is
+ * logged as {@code failed before the test method at ...}. A test that passes on
+ * its first attempt logs nothing.
+ *
  * <h2>How to use</h2> Prefer using the meta-annotation
  * {@link org.coldis.library.test.retry.TestWithRetry} on your test classes:
  *
@@ -66,7 +79,7 @@ import org.springframework.test.context.junit.jupiter.SpringExtension;
  * }
  * </pre>
  */
-public class RetryExtension implements TestExecutionExceptionHandler, TestWatcher {
+public class RetryExtension implements BeforeTestExecutionCallback, TestExecutionExceptionHandler, TestWatcher {
 	private static final Log LOGGER = LogFactory.getLog(RetryExtension.class);
 
 	/** Default maximum attempts if none is configured. */
@@ -77,6 +90,9 @@ public class RetryExtension implements TestExecutionExceptionHandler, TestWatche
 
 	/** Default random delay (ms upper bound) added before the next attempt. */
 	public static final Integer RANDOM_DELAY_BEFORE_NEXT_ATTEMPT = 3_000;
+
+	/** Store key of the moment (System.nanoTime) the first attempt's test method started. */
+	private static final String FIRST_ATTEMPT_START = "firstAttemptStart";
 
 	/**
 	 * @return The configured maximum number of attempts to run a test method before
@@ -233,6 +249,46 @@ public class RetryExtension implements TestExecutionExceptionHandler, TestWatche
 	 * @param  throwable the original test failure
 	 * @throws Throwable rethrows the last real (non-abort) failure if all attempts fail
 	 */
+	/**
+	 * Milliseconds elapsed since a System.nanoTime() reading.
+	 */
+	private long getElapsedMillis(
+			final long startNanos) {
+		return (System.nanoTime() - startNanos) / 1_000_000L;
+	}
+
+	/**
+	 * Logs one attempt on a fixed-format line (see the class documentation), read by CI to
+	 * tell how long each attempt of a retried test ran.
+	 *
+	 * @param context        Test context.
+	 * @param attempt        Attempt number (1-based).
+	 * @param durationMillis How long the test method ran, or null when the attempt never reached it.
+	 * @param error          The attempt's error, or null when it passed.
+	 */
+	private void logAttempt(
+			final ExtensionContext context,
+			final Integer attempt,
+			final Long durationMillis,
+			final Throwable error) {
+		final String testClassName = context.getRequiredTestMethod().getDeclaringClass().getName();
+		final String outcome = (error == null) ? "passed" : ((error instanceof TestAbortedException) ? "aborted" : "failed");
+		final String duration = (durationMillis == null) ? " before the test method" : (" in " + durationMillis + " ms");
+		final String location = (error == null) ? "" : (" at " + this.getErrorLocation(error, testClassName) + ": " + error.getClass().getName());
+		RetryExtension.LOGGER.info("Attempt " + attempt + " of " + RetryExtension.getMaxAttempts() + " for " + testClassName + "."
+				+ context.getRequiredTestMethod().getName() + " " + outcome + duration + location);
+	}
+
+	/**
+	 * Notes when the first attempt's test method starts: JUnit runs it, and the extension only
+	 * hears of it once it has failed.
+	 */
+	@Override
+	public void beforeTestExecution(
+			final ExtensionContext context) {
+		context.getStore(Namespace.create(RetryExtension.class, context.getUniqueId())).put(RetryExtension.FIRST_ATTEMPT_START, System.nanoTime());
+	}
+
 	@Override
 	public void handleTestExecutionException(
 			final ExtensionContext context,
@@ -245,6 +301,11 @@ public class RetryExtension implements TestExecutionExceptionHandler, TestWatche
 					+ " aborted, not retrying: " + throwable.getMessage());
 			throw throwable;
 		}
+
+		// Logs the first attempt, which JUnit ran before calling this handler.
+		final Long firstAttemptStart = context.getStore(Namespace.create(RetryExtension.class, context.getUniqueId()))
+				.get(RetryExtension.FIRST_ATTEMPT_START, Long.class);
+		this.logAttempt(context, 1, (firstAttemptStart == null) ? null : this.getElapsedMillis(firstAttemptStart), this.getOriginalError(throwable));
 
 		// Retries the test method up to a maximum number of attempts.
 		final TestContextManager testContextManager = this.getTestContextManager(context);
@@ -276,6 +337,7 @@ public class RetryExtension implements TestExecutionExceptionHandler, TestWatche
 
 			// Runs @BeforeEach and the test method — matching JUnit's lifecycle contract.
 			Throwable attemptError = null;
+			Long testMethodStart = null;
 			try {
 				// Runs Spring before-test-method callbacks.
 				testContextManager.beforeTestMethod(context.getRequiredTestInstance(), context.getRequiredTestMethod());
@@ -289,7 +351,8 @@ public class RetryExtension implements TestExecutionExceptionHandler, TestWatche
 					method.invoke(context.getRequiredTestInstance());
 				}
 
-				// Runs the test method.
+				// Runs the test method, timing only the method itself.
+				testMethodStart = System.nanoTime();
 				context.getRequiredTestMethod().invoke(context.getRequiredTestInstance());
 
 			}
@@ -297,6 +360,8 @@ public class RetryExtension implements TestExecutionExceptionHandler, TestWatche
 			catch (final Throwable error) {
 				attemptError = this.getOriginalError(error);
 			}
+
+			this.logAttempt(context, attempt, (testMethodStart == null) ? null : this.getElapsedMillis(testMethodStart), attemptError);
 
 			// If the attempt succeeded, exit.
 			if (attemptError == null) {
